@@ -4,12 +4,6 @@ on:
   push:
     branches: [graphide-ci]
   workflow_dispatch:
-    inputs:
-      bump:
-        description: "Cut a stable release (dev build if none)"
-        type: choice
-        default: none
-        options: [none, patch, minor, major]
 
 permissions:
   contents: read
@@ -19,47 +13,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  prepare:
-    runs-on: graphide-linux-x64-4
-    outputs:
-      channel: ${{ steps.v.outputs.channel }}
-      version: ${{ steps.v.outputs.version }}
-      ref: ${{ steps.v.outputs.ref }}
-      flip: ${{ steps.v.outputs.flip }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Resolve version
-        id: v
-        run: |
-          CHANNEL=dev
-          FLIP=false
-          BRANCH="$(printf %s "${GITHUB_REF#refs/heads/}" | tr -c "a-zA-Z0-9._-" "-")"
-          VERSION="$BRANCH-$(git rev-parse --short HEAD)"
-          REF="$GITHUB_SHA"
-          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
-          echo "flip=${FLIP:-true}" >> "$GITHUB_OUTPUT"
-
   # Linux x64 pixel native engine build in glibc 2.28 manylinux container
   pixel-native-linux:
-    needs: prepare
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-x64
-            runner: graphide-linux-x64-16
+            runner: graphide-linux-x64-8
             container: quay.io/pypa/manylinux_2_28_x86_64
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -77,20 +43,20 @@ jobs:
           if-no-files-found: error
 
   build:
-    needs: [prepare, pixel-native-linux]
+    needs: [pixel-native-linux]
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-x64
-            runner: graphide-linux-x64-16
+            runner: graphide-linux-x64-8
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.ref }}
+          fetch-depth: 0
 
       - uses: pnpm/action-setup@v4
 
@@ -98,8 +64,6 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-
-      - uses: dtolnay/rust-toolchain@stable
 
       - name: Cache agent-browser binary
         uses: actions/cache@v4
@@ -125,7 +89,10 @@ jobs:
           path: pixel/packages/native/${{ matrix.target }}
 
       - name: Build
-        run: scripts/release.sh "${{ needs.prepare.outputs.version }}" "${{ needs.prepare.outputs.channel }}"
+        run: |
+          BRANCH="$(printf %s "${GITHUB_REF#refs/heads/}" | tr -c "a-zA-Z0-9._-" "-")"
+          VERSION="$BRANCH-$(git rev-parse --short HEAD)"
+          scripts/release.sh "$VERSION" dev
 
       - uses: actions/upload-artifact@v4
         with:

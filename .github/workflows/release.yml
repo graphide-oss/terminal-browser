@@ -13,44 +13,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Linux x64 pixel native engine build in glibc 2.28 manylinux container
-  pixel-native-linux:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: linux-x64
-            runner: graphide-linux-x64-8
-            container: quay.io/pypa/manylinux_2_28_x86_64
-    runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: pixel/engine
-      - run: node scripts/build-native.mjs --release
-        working-directory: pixel/packages/pixel
-      - run: objdump -T pixel/packages/native/${{ matrix.target }}/pixel.node | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 | grep -qx GLIBC_2.28
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pixel-native-${{ matrix.target }}
-          path: pixel/packages/native/${{ matrix.target }}/pixel.node
-          if-no-files-found: error
-
+  # Single Linux x64 job: builds pixel.node inside glibc 2.28 manylinux container
+  # (with GLIBC_2.28 symbol verification), then runs full scripts/release.sh packaging.
   build:
-    needs: [pixel-native-linux]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: linux-x64
-            runner: graphide-linux-x64-8
-    runs-on: ${{ matrix.runner }}
+    name: build (linux-x64)
+    runs-on: graphide-linux-x64-8
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
     steps:
@@ -64,6 +31,16 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+
+      - name: Cache Rust pixel engine build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pixel-manylinux-cargo
+            pixel/engine/target
+          key: pixel-manylinux-rust-${{ runner.os }}-${{ hashFiles('pixel/engine/Cargo.lock') }}
+          restore-keys: |
+            pixel-manylinux-rust-${{ runner.os }}-
 
       - name: Cache agent-browser binary
         uses: actions/cache@v4
@@ -79,14 +56,31 @@ jobs:
           restore-keys: |
             pixel-cache-${{ runner.os }}-
 
+      - name: Build pixel native engine (manylinux glibc 2.28)
+        run: |
+          mkdir -p "$HOME/.cache/pixel-manylinux-cargo"
+          docker run --rm \
+            -v "$PWD:/work" \
+            -v "$HOME/.cache/pixel-manylinux-cargo:/root/.cargo" \
+            -w /work \
+            quay.io/pypa/manylinux_2_28_x86_64 \
+            bash -euo pipefail -c '
+              export PATH="/root/.cargo/bin:/usr/local/bin:$PATH"
+              if ! command -v cargo >/dev/null 2>&1; then
+                curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+              fi
+              if ! command -v node >/dev/null 2>&1; then
+                curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1
+              fi
+              cd /work/pixel/packages/pixel
+              node scripts/build-native.mjs --release
+              objdump -T /work/pixel/packages/native/linux-x64/pixel.node | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -1 | grep -qx GLIBC_2.28
+            '
+          sudo chown -R "$(id -u):$(id -g)" pixel/engine/target pixel/packages/native/linux-x64 "$HOME/.cache/pixel-manylinux-cargo"
+
       - run: pnpm install --frozen-lockfile
 
       - run: pnpm --filter @zenbu-labs/pixel build
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: pixel-native-${{ matrix.target }}
-          path: pixel/packages/native/${{ matrix.target }}
 
       - name: Build
         run: |
@@ -96,8 +90,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-linux-x64
           path: |
-            dist-release/terminal-browser-${{ matrix.target }}.tar.gz
-            dist-release/manifest-${{ matrix.target }}.json
+            dist-release/terminal-browser-linux-x64.tar.gz
+            dist-release/manifest-linux-x64.json
           if-no-files-found: error
